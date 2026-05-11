@@ -94,12 +94,12 @@ weight_2d: [24576, 6144]
 output_2d: [B * T, 6144]
 ```
 
-For `main.py` defaults, `B = 2` and `T = 17`:
+For `main.py` defaults, `B = 1` and `T = 64`:
 
 ```text
-input_2d:  [34, 24576]
+input_2d:  [64, 24576]
 weight_2d: [24576, 6144]
-output_2d: [34, 6144]
+output_2d: [64, 6144]
 ```
 
 The original Hugging Face conv weight is:
