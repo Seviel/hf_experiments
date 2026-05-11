@@ -49,6 +49,38 @@ class RMSNormGated(nn.Module):
         return hidden_states.to(input_dtype)
 
 
+class DepthwiseCausalConv1dMatmul(nn.Module):
+    def __init__(self, channels: int, kernel_size: int) -> None:
+        super().__init__()
+        self.channels = channels
+        self.kernel_size = kernel_size
+        self.weight = nn.Parameter(torch.empty(channels, 1, kernel_size))
+
+    def _block_diagonal_weight(self, weight: torch.Tensor) -> torch.Tensor:
+        channels = weight.shape[0]
+        weight_2d = weight.new_zeros(channels * self.kernel_size, channels)
+        channel_idx = torch.arange(channels, device=weight.device)
+        kernel_idx = torch.arange(self.kernel_size, device=weight.device)
+        row_idx = channel_idx[:, None] * self.kernel_size + kernel_idx[None, :]
+        col_idx = channel_idx[:, None].expand(channels, self.kernel_size)
+        weight_2d[row_idx.reshape(-1), col_idx.reshape(-1)] = weight.reshape(-1)
+        return weight_2d
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if hidden_states.shape[1] != self.channels:
+            raise ValueError(f"Expected {self.channels} channels, got {hidden_states.shape[1]}.")
+
+        input_dtype = hidden_states.dtype
+        batch_size, _, seq_len = hidden_states.shape
+
+        hidden_states = F.pad(hidden_states, (self.kernel_size - 1, 0))
+        windows = hidden_states.unfold(dimension=-1, size=self.kernel_size, step=1)
+        input_2d = windows.permute(0, 2, 1, 3).reshape(batch_size * seq_len, self.channels * self.kernel_size)
+        weight_2d = self._block_diagonal_weight(self.weight[:, 0])
+        output_2d = input_2d.to(weight_2d.dtype) @ weight_2d
+        return output_2d.reshape(batch_size, seq_len, self.channels).transpose(1, 2).to(input_dtype)
+
+
 def apply_mask_to_padding_states(
     hidden_states: torch.Tensor,
     attention_mask: torch.Tensor | None,
@@ -214,13 +246,9 @@ class GatedDeltaNet(nn.Module):
         self.layer_norm_epsilon = config.rms_norm_eps
         self.conv_dim = self.key_dim * 2 + self.value_dim
 
-        self.conv1d = nn.Conv1d(
-            in_channels=self.conv_dim,
-            out_channels=self.conv_dim,
-            bias=False,
+        self.conv1d = DepthwiseCausalConv1dMatmul(
+            channels=self.conv_dim,
             kernel_size=self.conv_kernel_size,
-            groups=self.conv_dim,
-            padding=self.conv_kernel_size - 1,
         )
         self.dt_bias = nn.Parameter(torch.ones(self.num_v_heads))
         self.A_log = nn.Parameter(torch.log(torch.empty(self.num_v_heads).uniform_(0, 16)))
@@ -256,7 +284,7 @@ class GatedDeltaNet(nn.Module):
 
         mixed_qkv = self.in_proj_qkv(hidden_states)
         mixed_qkv = mixed_qkv.transpose(1, 2)
-        mixed_qkv = F.silu(self.conv1d(mixed_qkv)[:, :, : mixed_qkv.shape[-1]])
+        mixed_qkv = F.silu(self.conv1d(mixed_qkv))
         mixed_qkv = mixed_qkv.transpose(1, 2)
 
         query, key, value = torch.split(

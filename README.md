@@ -33,6 +33,69 @@ output:         [B, T, H]
 
 `attention_mask` follows the Hugging Face prefill behavior: when present for a multi-batch, multi-token input, masked token states are zeroed before projection.
 
+## 2D Matmul Causal Conv Dimensions
+
+The depthwise causal conv is lowered into one dense 2D matmul. The dense weight is block diagonal: each output channel reads only its own `kernel_size` input-window values.
+
+```text
+mixed_qkv before conv: [B, C, T]
+padded:                [B, C, T + kernel_size - 1]
+windows:               [B, C, T, kernel_size]
+```
+
+Then:
+
+```text
+Kc = kernel_size = 4
+
+input_2d = reshape(transpose(windows), [B * T, C * Kc])
+weight_2d = dense_block_diag(conv1d.weight)
+output_2d = input_2d @ weight_2d
+```
+
+Shapes:
+
+```text
+input_2d:     [B * T, C * Kc]
+weight_2d:    [C * Kc, C]
+output_2d:    [B * T, C]
+output_final: [B, C, T]
+```
+
+For Qwen3.5-0.8B:
+
+```text
+C = 6144
+Kc = 4
+C * Kc = 24576
+
+input_2d:  [B * T, 24576]
+weight_2d: [24576, 6144]
+output_2d: [B * T, 6144]
+```
+
+For `main.py` defaults, `B = 2` and `T = 17`:
+
+```text
+input_2d:  [34, 24576]
+weight_2d: [24576, 6144]
+output_2d: [34, 6144]
+```
+
+The original Hugging Face conv weight is:
+
+```text
+conv1d.weight: [6144, 1, 4]
+```
+
+The dense 2D matrix places `conv1d.weight[c, 0, k]` at:
+
+```text
+weight_2d[c * Kc + k, c]
+```
+
+All other entries are zero.
+
 ## High-Level Pseudocode
 
 ```text
@@ -46,12 +109,27 @@ function gated_delta_net_prefill(hidden_states):
     mixed_qkv = in_proj_qkv(hidden_states)
     # mixed_qkv: [B, T, C], C = K + K + V
 
-    # Depthwise causal convolution over time.
+    # Depthwise causal convolution over time, expressed as 2D matmuls.
     mixed_qkv = transpose(mixed_qkv, dims=(1, 2))
     # mixed_qkv: [B, C, T]
 
-    mixed_qkv = silu(depthwise_conv1d(mixed_qkv, kernel_size=4))
-    mixed_qkv = mixed_qkv[:, :, :T]
+    padded = left_pad(mixed_qkv, size=kernel_size - 1)
+    # padded: [B, C, T + kernel_size - 1]
+
+    windows = unfold(padded, dim=time, size=kernel_size, step=1)
+    # windows: [B, C, T, kernel_size]
+
+    input_2d = reshape(transpose(windows), [B * T, C * kernel_size])
+    # input_2d: [B * T, C * kernel_size]
+
+    weight_2d = dense_block_diag(conv1d.weight)
+    # weight_2d: [C * kernel_size, C]
+
+    output_2d = input_2d @ weight_2d
+    # output_2d: [B * T, C]
+
+    mixed_qkv = transpose(reshape(output_2d, [B, T, C]))
+    mixed_qkv = silu(mixed_qkv)
     # mixed_qkv: [B, C, T]
 
     mixed_qkv = transpose(mixed_qkv, dims=(1, 2))
