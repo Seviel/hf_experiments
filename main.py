@@ -9,9 +9,10 @@ import torch
 from huggingface_hub import hf_hub_download
 from safetensors.torch import safe_open
 from transformers import AutoConfig
+from transformers.cache_utils import DynamicCache
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
 
-from gated_delta_net import GatedDeltaNet, GatedDeltaNetConfig
+from gated_delta_net import GatedDeltaNet, GatedDeltaNetCache, GatedDeltaNetConfig
 
 
 DTYPES = {
@@ -31,6 +32,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--layer-idx", type=int, default=None, help="Defaults to the first linear-attention layer.")
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--seq-len", type=int, default=17)
+    parser.add_argument("--decode-steps", type=int, default=3)
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--dtype", choices=sorted(DTYPES), default="float32")
@@ -107,6 +109,24 @@ def load_hf_linear_attn_state(
     return state
 
 
+def compare_outputs(
+    label: str,
+    hf_output: torch.Tensor,
+    standalone_output: torch.Tensor,
+    atol: float,
+    rtol: float,
+) -> bool:
+    diff = (hf_output - standalone_output).abs()
+    max_abs = diff.max().item()
+    max_rel = (diff / hf_output.abs().clamp_min(1e-8)).max().item()
+    passed = torch.allclose(hf_output, standalone_output, atol=atol, rtol=rtol)
+
+    print(f"{label}_max_abs_diff: {max_abs:.8g}")
+    print(f"{label}_max_rel_diff: {max_rel:.8g}")
+    print(f"{label}_result: {'PASS' if passed else 'FAIL'}")
+    return passed
+
+
 def main() -> None:
     args = parse_args()
     dtype = DTYPES[args.dtype]
@@ -131,30 +151,67 @@ def main() -> None:
     standalone_module.copy_weights_from_hf(hf_module)
 
     generator = torch.Generator(device="cpu").manual_seed(args.seed)
+    total_seq_len = args.seq_len + args.decode_steps
     hidden_states = torch.randn(
         args.batch_size,
-        args.seq_len,
+        total_seq_len,
         text_config.hidden_size,
         generator=generator,
         dtype=torch.float32,
     ).to(device=device, dtype=dtype)
 
     with torch.inference_mode():
-        hf_output = hf_module(hidden_states=hidden_states, attention_mask=None)
-        standalone_output = standalone_module(hidden_states, attention_mask=None)
+        prefill_hidden_states = hidden_states[:, : args.seq_len]
+        decode_hidden_states = hidden_states[:, args.seq_len :]
 
-    diff = (hf_output - standalone_output).abs()
-    max_abs = diff.max().item()
-    max_rel = (diff / hf_output.abs().clamp_min(1e-8)).max().item()
-    passed = torch.allclose(hf_output, standalone_output, atol=args.atol, rtol=args.rtol)
+        hf_prefill_output = hf_module(hidden_states=prefill_hidden_states, attention_mask=None)
+        standalone_prefill_output = standalone_module(prefill_hidden_states, attention_mask=None)
+
+        hf_cache = DynamicCache(config=text_config)
+        standalone_cache = GatedDeltaNetCache()
+        hf_cached_outputs = [
+            hf_module(hidden_states=prefill_hidden_states, cache_params=hf_cache, attention_mask=None)
+        ]
+        standalone_cached_outputs = [
+            standalone_module(prefill_hidden_states, attention_mask=None, cache_params=standalone_cache)
+        ]
+
+        for step in range(args.decode_steps):
+            token_hidden_states = decode_hidden_states[:, step : step + 1]
+            hf_cached_outputs.append(
+                hf_module(hidden_states=token_hidden_states, cache_params=hf_cache, attention_mask=None)
+            )
+            standalone_cached_outputs.append(
+                standalone_module(token_hidden_states, attention_mask=None, cache_params=standalone_cache)
+            )
+
+        hf_cached_output = torch.cat(hf_cached_outputs, dim=1)
+        standalone_cached_output = torch.cat(standalone_cached_outputs, dim=1)
 
     print(f"model_id: {args.model_id}")
     print(f"layer_idx: {layer_idx}")
-    print(f"shape: batch={args.batch_size}, seq={args.seq_len}, hidden={text_config.hidden_size}")
+    print(
+        f"shape: batch={args.batch_size}, prefill_seq={args.seq_len}, "
+        f"decode_steps={args.decode_steps}, hidden={text_config.hidden_size}"
+    )
     print(f"dtype: {args.dtype}")
-    print(f"max_abs_diff: {max_abs:.8g}")
-    print(f"max_rel_diff: {max_rel:.8g}")
     print(f"tolerance: atol={args.atol:g}, rtol={args.rtol:g}")
+
+    prefill_passed = compare_outputs(
+        "prefill",
+        hf_prefill_output,
+        standalone_prefill_output,
+        args.atol,
+        args.rtol,
+    )
+    cache_passed = compare_outputs(
+        "cached_decode",
+        hf_cached_output,
+        standalone_cached_output,
+        args.atol,
+        args.rtol,
+    )
+    passed = prefill_passed and cache_passed
     print(f"result: {'PASS' if passed else 'FAIL'}")
 
     if not passed:

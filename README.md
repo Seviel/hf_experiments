@@ -1,8 +1,8 @@
 # Standalone Qwen3.5 Gated DeltaNet
 
-This repo contains a standalone PyTorch implementation of the Qwen3.5 Gated DeltaNet prefill path in `gated_delta_net.py`, plus `main.py`, which compares it against the Hugging Face implementation for `Qwen/Qwen3.5-0.8B`.
+This repo contains a standalone PyTorch implementation of the Qwen3.5 Gated DeltaNet prefill and cached token-decode paths in `gated_delta_net.py`, plus `main.py`, which compares it against the Hugging Face implementation for `Qwen/Qwen3.5-0.8B`.
 
-The standalone module currently supports full-sequence prefill only. It does not implement the autoregressive cache path.
+The causal depthwise convolution is expressed as one dense 2D matmul.
 
 ## Qwen3.5-0.8B Dimensions
 
@@ -28,10 +28,30 @@ chunk_size                       = 64
 ```text
 hidden_states:  [B, T, H]
 attention_mask: [B, T] or None
+cache_params:   GatedDeltaNetCache or None
 output:         [B, T, H]
 ```
 
 `attention_mask` follows the Hugging Face prefill behavior: when present for a multi-batch, multi-token input, masked token states are zeroed before projection.
+
+## Cache State Dimensions
+
+The standalone cache mirrors the Hugging Face linear-attention cache state for one layer.
+
+```text
+conv_states:      [B, C, kernel_size] = [B, 6144, 4]
+recurrent_states: [B, NV, DK, DV]     = [B, 16, 128, 128]
+```
+
+`conv_states` stores the most recent projected QKV inputs before convolution. `recurrent_states` stores the DeltaNet memory used by token-by-token decode.
+
+After a prefill call with `cache_params`, both states are populated. Later single-token calls reuse them:
+
+```text
+prefill input: [B, T, H]
+decode input:  [B, 1, H]
+decode output: [B, 1, H]
+```
 
 ## 2D Matmul Causal Conv Dimensions
 
@@ -96,39 +116,65 @@ weight_2d[c * Kc + k, c]
 
 All other entries are zero.
 
+For cached single-token decode, the same 2D weight is used with one row per batch item:
+
+```text
+new_projected_token: [B, C, 1]
+old_conv_state:      [B, C, Kc]
+cat_state_and_token: [B, C, Kc + 1]
+updated_conv_state:  [B, C, Kc]
+
+decode_window: [B, C, Kc]
+input_2d:      [B, C * Kc] = [B, 24576]
+weight_2d:     [C * Kc, C] = [24576, 6144]
+output_2d:     [B, C]      = [B, 6144]
+output_final:  [B, C, 1]
+```
+
 ## High-Level Pseudocode
 
 ```text
-function gated_delta_net_prefill(hidden_states):
+function gated_delta_net(hidden_states, cache=None):
     # hidden_states: [B, T, H]
 
     hidden_states = apply_attention_mask(hidden_states)
     B, T, H = hidden_states.shape
+    has_cache = cache is not None and cache.has_previous_state(layer_idx)
 
     # Project input into concatenated query/key/value stream.
     mixed_qkv = in_proj_qkv(hidden_states)
     # mixed_qkv: [B, T, C], C = K + K + V
 
-    # Depthwise causal convolution over time, expressed as 2D matmuls.
+    z    = reshape(in_proj_z(hidden_states), [B, T, NV, DV])
+    beta = sigmoid(in_proj_b(hidden_states))
+    a    = in_proj_a(hidden_states)
+
+    # Depthwise causal convolution over time, expressed as 2D matmul.
     mixed_qkv = transpose(mixed_qkv, dims=(1, 2))
     # mixed_qkv: [B, C, T]
 
-    padded = left_pad(mixed_qkv, size=kernel_size - 1)
-    # padded: [B, C, T + kernel_size - 1]
+    if has_cache and T == 1:
+        mixed_qkv = causal_conv_cached_step(mixed_qkv, cache.conv_states)
+        # mixed_qkv: [B, C, 1]
+    else:
+        if has_cache:
+            mixed_qkv = concat(cache.conv_states, mixed_qkv, dim=time)
 
-    windows = unfold(padded, dim=time, size=kernel_size, step=1)
-    # windows: [B, C, T, kernel_size]
+        if cache is not None:
+            cache.conv_states = last_kernel_size_tokens(mixed_qkv)
 
-    input_2d = reshape(transpose(windows), [B * T, C * kernel_size])
-    # input_2d: [B * T, C * kernel_size]
+        padded = left_pad(mixed_qkv, size=kernel_size - 1)
+        windows = unfold(padded, dim=time, size=kernel_size, step=1)
+        # windows: [B, C, effective_T, kernel_size]
 
-    weight_2d = dense_block_diag(conv1d.weight)
-    # weight_2d: [C * kernel_size, C]
+        input_2d = reshape(transpose(windows), [B * effective_T, C * kernel_size])
+        weight_2d = dense_block_diag(conv1d.weight)
+        output_2d = input_2d @ weight_2d
+        mixed_qkv = transpose(reshape(output_2d, [B, effective_T, C]))
 
-    output_2d = input_2d @ weight_2d
-    # output_2d: [B * T, C]
+        if has_cache:
+            mixed_qkv = mixed_qkv[:, :, -T:]
 
-    mixed_qkv = transpose(reshape(output_2d, [B, T, C]))
     mixed_qkv = silu(mixed_qkv)
     # mixed_qkv: [B, C, T]
 
@@ -141,14 +187,6 @@ function gated_delta_net_prefill(hidden_states):
     query = reshape(query, [B, T, NK, DK])
     key   = reshape(key,   [B, T, NK, DK])
     value = reshape(value, [B, T, NV, DV])
-
-    # Extra projections used by the delta rule and gated output norm.
-    z    = reshape(in_proj_z(hidden_states), [B, T, NV, DV])
-    beta = sigmoid(in_proj_b(hidden_states))
-    a    = in_proj_a(hidden_states)
-    # z:    [B, T, NV, DV]
-    # beta: [B, T, NV]
-    # a:    [B, T, NV]
 
     # Per-head decay.
     g = -exp(A_log) * softplus(a + dt_bias)
@@ -163,15 +201,20 @@ function gated_delta_net_prefill(hidden_states):
     # query: [B, T, NV, DK]
     # key:   [B, T, NV, DK]
 
-    core = chunk_gated_delta_rule(
-        query=query,
-        key=key,
-        value=value,
-        g=g,
-        beta=beta,
-        chunk_size=64,
-        use_qk_l2norm=True,
-    )
+    if has_cache and T == 1:
+        core, recurrent_state = recurrent_gated_delta_rule(
+            query, key, value, g, beta, initial_state=cache.recurrent_states
+        )
+    else:
+        core, recurrent_state = chunk_gated_delta_rule(
+            query, key, value, g, beta,
+            initial_state=cache.recurrent_states if has_cache else None,
+            chunk_size=64,
+            use_qk_l2norm=True,
+        )
+
+    if cache is not None:
+        cache.recurrent_states = recurrent_state
     # core: [B, T, NV, DV]
 
     # Head-wise gated RMSNorm.
@@ -264,6 +307,52 @@ function chunk_gated_delta_rule(query, key, value, g, beta):
     # output: [B, T, NV, DV]
 
     return output
+```
+
+## Token Decode Recurrent Rule Pseudocode
+
+For cached single-token decode, the layer uses the recurrent form of the delta rule.
+
+```text
+function recurrent_gated_delta_rule(query, key, value, g, beta, recurrent_state):
+    # query:           [B, 1, NV, DK]
+    # key:             [B, 1, NV, DK]
+    # value:           [B, 1, NV, DV]
+    # g:               [B, 1, NV]
+    # beta:            [B, 1, NV]
+    # recurrent_state: [B, NV, DK, DV]
+
+    query = l2norm(query, dim=-1) / sqrt(DK)
+    key   = l2norm(key,   dim=-1)
+
+    q = query[:, 0]
+    k = key[:, 0]
+    v = value[:, 0]
+    gate_decay = exp(g[:, 0])
+    beta_t = beta[:, 0]
+    # q:          [B, NV, DK]
+    # k:          [B, NV, DK]
+    # v:          [B, NV, DV]
+    # gate_decay: [B, NV]
+    # beta_t:     [B, NV]
+
+    recurrent_state = recurrent_state * gate_decay[..., None, None]
+    # recurrent_state: [B, NV, DK, DV]
+
+    value_from_memory = sum(recurrent_state * k[..., None], dim=DK)
+    # value_from_memory: [B, NV, DV]
+
+    delta = (v - value_from_memory) * beta_t[..., None]
+    # delta: [B, NV, DV]
+
+    recurrent_state = recurrent_state + k[..., None] * delta[..., None, :]
+    # recurrent_state: [B, NV, DK, DV]
+
+    output = sum(recurrent_state * q[..., None], dim=DK)
+    # output: [B, NV, DV]
+
+    output = reshape(output, [B, 1, NV, DV])
+    return output, recurrent_state
 ```
 
 ## Weight Copying

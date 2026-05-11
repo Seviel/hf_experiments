@@ -80,6 +80,87 @@ class DepthwiseCausalConv1dMatmul(nn.Module):
         output_2d = input_2d.to(weight_2d.dtype) @ weight_2d
         return output_2d.reshape(batch_size, seq_len, self.channels).transpose(1, 2).to(input_dtype)
 
+    def cached_step(self, hidden_states: torch.Tensor, conv_state: torch.Tensor) -> torch.Tensor:
+        if hidden_states.shape[1] != self.channels:
+            raise ValueError(f"Expected {self.channels} channels, got {hidden_states.shape[1]}.")
+        if hidden_states.shape[-1] != 1:
+            raise ValueError(f"cached_step expects one token, got sequence length {hidden_states.shape[-1]}.")
+
+        input_dtype = hidden_states.dtype
+        batch_size = hidden_states.shape[0]
+        hidden_states_new = torch.cat([conv_state, hidden_states], dim=-1).to(self.weight.dtype)
+        conv_state.copy_(hidden_states_new[:, :, -conv_state.shape[-1] :])
+
+        window = hidden_states_new[:, :, -self.kernel_size :]
+        input_2d = window.reshape(batch_size, self.channels * self.kernel_size)
+        weight_2d = self._block_diagonal_weight(self.weight[:, 0])
+        output_2d = input_2d.to(weight_2d.dtype) @ weight_2d
+        return output_2d.reshape(batch_size, self.channels, 1).to(input_dtype)
+
+
+class GatedDeltaNetCacheLayer:
+    def __init__(self) -> None:
+        self.conv_states: torch.Tensor | None = None
+        self.recurrent_states: torch.Tensor | None = None
+        self.has_previous_state = False
+
+    def update_conv_state(self, conv_states: torch.Tensor) -> torch.Tensor:
+        if self.conv_states is None:
+            self.conv_states = torch.zeros_like(conv_states)
+
+        if not self.has_previous_state:
+            self.conv_states.copy_(conv_states)
+            self.has_previous_state = True
+            return self.conv_states
+
+        num_new_tokens = conv_states.shape[-1]
+        conv_kernel_size = self.conv_states.shape[-1]
+        if num_new_tokens >= conv_kernel_size:
+            self.conv_states.copy_(conv_states[..., -conv_kernel_size:])
+        else:
+            new_conv_states = self.conv_states.roll(shifts=-num_new_tokens, dims=-1)
+            new_conv_states[:, :, -num_new_tokens:] = conv_states
+            self.conv_states.copy_(new_conv_states)
+        return self.conv_states
+
+    def update_recurrent_state(self, recurrent_states: torch.Tensor) -> torch.Tensor:
+        if self.recurrent_states is None:
+            self.recurrent_states = torch.zeros_like(recurrent_states)
+        self.recurrent_states.copy_(recurrent_states)
+        return self.recurrent_states
+
+    def reset(self) -> None:
+        if self.conv_states is not None:
+            self.conv_states.zero_()
+        if self.recurrent_states is not None:
+            self.recurrent_states.zero_()
+        self.has_previous_state = False
+
+
+class GatedDeltaNetCache:
+    def __init__(self) -> None:
+        self.layers: list[GatedDeltaNetCacheLayer] = []
+
+    def _ensure_layer(self, layer_idx: int) -> GatedDeltaNetCacheLayer:
+        while len(self.layers) <= layer_idx:
+            self.layers.append(GatedDeltaNetCacheLayer())
+        return self.layers[layer_idx]
+
+    def has_previous_state(self, layer_idx: int) -> bool:
+        if layer_idx >= len(self.layers):
+            return False
+        return self.layers[layer_idx].has_previous_state
+
+    def update_conv_state(self, conv_states: torch.Tensor, layer_idx: int) -> torch.Tensor:
+        return self._ensure_layer(layer_idx).update_conv_state(conv_states)
+
+    def update_recurrent_state(self, recurrent_states: torch.Tensor, layer_idx: int) -> torch.Tensor:
+        return self._ensure_layer(layer_idx).update_recurrent_state(recurrent_states)
+
+    def reset(self) -> None:
+        for layer in self.layers:
+            layer.reset()
+
 
 def apply_mask_to_padding_states(
     hidden_states: torch.Tensor,
@@ -278,13 +359,43 @@ class GatedDeltaNet(nn.Module):
     def copy_weights_from_hf(self, hf_module: nn.Module) -> None:
         self.load_state_dict(hf_module.state_dict(), strict=True)
 
-    def forward(self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        cache_params: GatedDeltaNetCache | None = None,
+    ) -> torch.Tensor:
         hidden_states = apply_mask_to_padding_states(hidden_states, attention_mask)
         batch_size, seq_len, _ = hidden_states.shape
+        use_precomputed_states = cache_params is not None and cache_params.has_previous_state(self.layer_idx)
+
+        if use_precomputed_states:
+            conv_state = cache_params.layers[self.layer_idx].conv_states
+            recurrent_state = cache_params.layers[self.layer_idx].recurrent_states
 
         mixed_qkv = self.in_proj_qkv(hidden_states)
         mixed_qkv = mixed_qkv.transpose(1, 2)
-        mixed_qkv = F.silu(self.conv1d(mixed_qkv))
+
+        z = self.in_proj_z(hidden_states).reshape(batch_size, seq_len, -1, self.head_v_dim)
+        beta = self.in_proj_b(hidden_states).sigmoid()
+        a = self.in_proj_a(hidden_states)
+
+        if use_precomputed_states and seq_len == 1:
+            if conv_state is None or recurrent_state is None:
+                raise ValueError("Cached decode requires initialized conv and recurrent states.")
+            mixed_qkv = F.silu(self.conv1d.cached_step(mixed_qkv, conv_state))
+        else:
+            if use_precomputed_states:
+                if conv_state is None:
+                    raise ValueError("Cached continuation requires initialized conv state.")
+                mixed_qkv = torch.cat([conv_state, mixed_qkv], dim=-1)
+            if cache_params is not None:
+                new_conv_state = F.pad(mixed_qkv, (self.conv_kernel_size - mixed_qkv.shape[-1], 0))
+                cache_params.update_conv_state(new_conv_state, self.layer_idx)
+            mixed_qkv = F.silu(self.conv1d(mixed_qkv))
+            if use_precomputed_states:
+                mixed_qkv = mixed_qkv[:, :, -seq_len:]
+
         mixed_qkv = mixed_qkv.transpose(1, 2)
 
         query, key, value = torch.split(
@@ -296,9 +407,6 @@ class GatedDeltaNet(nn.Module):
         key = key.reshape(batch_size, seq_len, -1, self.head_k_dim)
         value = value.reshape(batch_size, seq_len, -1, self.head_v_dim)
 
-        z = self.in_proj_z(hidden_states).reshape(batch_size, seq_len, -1, self.head_v_dim)
-        beta = self.in_proj_b(hidden_states).sigmoid()
-        a = self.in_proj_a(hidden_states)
         g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
 
         if self.num_v_heads // self.num_k_heads > 1:
@@ -306,16 +414,33 @@ class GatedDeltaNet(nn.Module):
             query = query.repeat_interleave(repeats, dim=2)
             key = key.repeat_interleave(repeats, dim=2)
 
-        core_attn_out, _ = torch_chunk_gated_delta_rule(
-            query,
-            key,
-            value,
-            g=g,
-            beta=beta,
-            initial_state=None,
-            output_final_state=False,
-            use_qk_l2norm_in_kernel=True,
-        )
+        if use_precomputed_states and seq_len == 1:
+            core_attn_out, last_recurrent_state = torch_recurrent_gated_delta_rule(
+                query,
+                key,
+                value,
+                g=g,
+                beta=beta,
+                initial_state=recurrent_state,
+                output_final_state=cache_params is not None,
+                use_qk_l2norm_in_kernel=True,
+            )
+        else:
+            core_attn_out, last_recurrent_state = torch_chunk_gated_delta_rule(
+                query,
+                key,
+                value,
+                g=g,
+                beta=beta,
+                initial_state=recurrent_state if use_precomputed_states else None,
+                output_final_state=cache_params is not None,
+                use_qk_l2norm_in_kernel=True,
+            )
+
+        if cache_params is not None:
+            if last_recurrent_state is None:
+                raise ValueError("Cache update requested but no recurrent state was returned.")
+            cache_params.update_recurrent_state(last_recurrent_state, self.layer_idx)
 
         core_attn_out = core_attn_out.reshape(-1, self.head_v_dim)
         z = z.reshape(-1, self.head_v_dim)
