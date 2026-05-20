@@ -12,7 +12,12 @@ from transformers import AutoConfig
 from transformers.cache_utils import DynamicCache
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
 
-from gated_delta_net import GatedDeltaNet, GatedDeltaNetCache, GatedDeltaNetConfig
+if __package__ is None or __package__ == "":
+    import sys
+
+    sys.path.append(str(Path(__file__).resolve().parents[1]))
+
+from gated_delta_net.model import GatedDeltaNet, GatedDeltaNetCache, GatedDeltaNetConfig
 
 
 DTYPES = {
